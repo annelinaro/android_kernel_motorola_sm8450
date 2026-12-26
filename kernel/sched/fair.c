@@ -8077,6 +8077,9 @@ bool sched_hiphi_keep_prev(struct task_struct *p, int prev, int best,
 	new_idle = idle_get_state(cpu_rq(best));
 	return old_idle && new_idle && old_idle->exit_latency <= new_idle->exit_latency;
 }
+#if IS_MODULE(CONFIG_SCHED_WALT)
+EXPORT_SYMBOL_GPL(sched_hiphi_keep_prev);
+#endif
 #endif
 
 /*

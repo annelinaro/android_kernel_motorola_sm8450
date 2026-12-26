@@ -1100,6 +1100,16 @@ int walt_find_energy_efficient_cpu(struct task_struct *p, int prev_cpu,
 	    !check_for_higher_capacity(prev_cpu, start_cpu))
 		best_energy_cpu = prev_cpu;
 
+	/* Only retain a CPU that survived WALT's own candidate filtering. */
+	if (IS_ENABLED(CONFIG_SCHED_HIPHI) &&
+	    sched_hiphi_keep_prev(p, prev_cpu, best_energy_cpu, prev_energy, best_energy) &&
+	    cpumask_test_cpu(prev_cpu, candidates) &&
+	    !check_for_higher_capacity(start_cpu, prev_cpu) &&
+	    !cpu_partial_halted(prev_cpu) && task_fits_capacity(p, prev_cpu) &&
+	    !walt_should_reject_fbt_cpu(&per_cpu(walt_rq, prev_cpu), p, prev_cpu,
+					order_index, &fbt_env))
+		best_energy_cpu = prev_cpu;
+
 unlock:
 	rcu_read_unlock();
 out:
