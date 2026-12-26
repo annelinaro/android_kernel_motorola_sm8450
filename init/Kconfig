@@ -847,6 +847,16 @@ config UCLAMP_TASK
 
 	  If in doubt, say N.
 
+config SCHED_HIPHI
+	bool "Interactive fair scheduling for Motorola hiphi"
+	depends on ARM64 && SMP && UCLAMP_TASK && SYSCTL && CPU_IDLE
+	help
+	  Let normal user tasks with an effective utilization floor request
+	  shorter EEVDF slices. Higher modes also allow selective wakeup
+	  preemption and limit migrations between idle capacity classes.
+	  The policy starts disabled. See Documentation/scheduler/hiphi.rst
+	  for the kernel.sched_hiphi_mode sysctl and tuning instructions.
+
 config UCLAMP_BUCKETS_COUNT
 	int "Number of supported utilization clamp buckets"
 	range 5 20
