@@ -100,6 +100,40 @@ unsigned int sysctl_sched_base_slice			= 700000ULL;
 EXPORT_SYMBOL_GPL(sysctl_sched_base_slice);
 static unsigned int normalized_sysctl_sched_base_slice	= 700000ULL;
 
+#ifdef CONFIG_SCHED_HIPHI
+/* Cumulative modes: off, short requests, wakeup preemption, placement. */
+static unsigned int hiphi_mode __read_mostly;
+static unsigned int hiphi_min_util __read_mostly = SCHED_CAPACITY_SCALE / 4;
+static unsigned int hiphi_slice_pct __read_mostly = 50;
+static unsigned int hiphi_util_max __ro_after_init = SCHED_CAPACITY_SCALE;
+static unsigned int hiphi_slice_min __ro_after_init = 25;
+
+static bool hiphi_interactive(struct task_struct *p)
+{
+	unsigned int threshold = READ_ONCE(hiphi_min_util);
+
+	if (p->policy != SCHED_NORMAL || (p->flags & PF_KTHREAD) ||
+	    !uclamp_is_used())
+		return false;
+
+	/* A cgroup or system ceiling can override the requested floor. */
+	return uclamp_eff_value(p, UCLAMP_MIN) >= threshold &&
+	       uclamp_eff_value(p, UCLAMP_MAX) >= threshold;
+}
+#endif
+
+static inline u64 fair_request_slice(struct sched_entity *se)
+{
+	u64 base = sysctl_sched_base_slice;
+
+#ifdef CONFIG_SCHED_HIPHI
+	if (READ_ONCE(hiphi_mode) && entity_is_task(se) &&
+	    hiphi_interactive(task_of(se)))
+		return max_t(u64, 1, base * READ_ONCE(hiphi_slice_pct) / 100);
+#endif
+	return base;
+}
+
 /*
  * After fork, child runs first. If set to 0 (default) then
  * parent will (try to) run first.
@@ -167,6 +201,35 @@ static unsigned int sysctl_numa_balancing_promote_rate_limit = 65536;
 
 #ifdef CONFIG_SYSCTL
 static struct ctl_table sched_fair_sysctls[] = {
+#ifdef CONFIG_SCHED_HIPHI
+	{
+		.procname	= "sched_hiphi_mode",
+		.data		= &hiphi_mode,
+		.maxlen		= sizeof(hiphi_mode),
+		.mode		= 0644,
+		.proc_handler	= proc_douintvec_minmax,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= SYSCTL_THREE,
+	},
+	{
+		.procname	= "sched_hiphi_min_util",
+		.data		= &hiphi_min_util,
+		.maxlen		= sizeof(hiphi_min_util),
+		.mode		= 0644,
+		.proc_handler	= proc_douintvec_minmax,
+		.extra1		= SYSCTL_ONE,
+		.extra2		= &hiphi_util_max,
+	},
+	{
+		.procname	= "sched_hiphi_slice_pct",
+		.data		= &hiphi_slice_pct,
+		.maxlen		= sizeof(hiphi_slice_pct),
+		.mode		= 0644,
+		.proc_handler	= proc_douintvec_minmax,
+		.extra1		= &hiphi_slice_min,
+		.extra2		= SYSCTL_ONE_HUNDRED,
+	},
+#endif
 	{
 		.procname       = "sched_child_runs_first",
 		.data           = &sysctl_sched_child_runs_first,
@@ -920,7 +983,7 @@ struct sched_entity *__pick_first_entity(struct cfs_rq *cfs_rq)
  *
  * Which allows tree pruning through eligibility.
  */
-static struct sched_entity *pick_eevdf(struct cfs_rq *cfs_rq)
+static struct sched_entity *pick_eevdf(struct cfs_rq *cfs_rq, bool protect)
 {
 	struct rb_node *node = cfs_rq->tasks_timeline.rb_root.rb_node;
 	struct sched_entity *se = __pick_first_entity(cfs_rq);
@@ -941,7 +1004,8 @@ static struct sched_entity *pick_eevdf(struct cfs_rq *cfs_rq)
 	 * Once selected, run a task until it either becomes non-eligible or
 	 * until it gets a new slice. See the HACK in set_next_entity().
 	 */
-	if (sched_feat(RUN_TO_PARITY) && curr && curr->vlag == curr->deadline)
+	if (protect && sched_feat(RUN_TO_PARITY) && curr &&
+	    curr->vlag == curr->deadline)
 		return curr;
 
 	/* Pick the leftmost entity if it's eligible */
@@ -1040,9 +1104,9 @@ static void update_deadline(struct cfs_rq *cfs_rq, struct sched_entity *se)
 	/*
 	 * For EEVDF the virtual time slope is determined by w_i (iow.
 	 * nice) while the request time r_i is determined by
-	 * sysctl_sched_base_slice.
+	 * fair_request_slice().
 	 */
-	se->slice = sysctl_sched_base_slice;
+	se->slice = fair_request_slice(se);
 
 	/*
 	 * EEVDF: vd_i = ve_i + r_i / w_i
@@ -5214,7 +5278,7 @@ place_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
 	u64 vslice, vruntime = avg_vruntime(cfs_rq);
 	s64 lag = 0;
 
-	se->slice = sysctl_sched_base_slice;
+	se->slice = fair_request_slice(se);
 	vslice = calc_delta_fair(se->slice, se);
 
 	/*
@@ -5515,7 +5579,7 @@ pick_next_entity(struct cfs_rq *cfs_rq, struct sched_entity *curr)
 	    cfs_rq->next && entity_eligible(cfs_rq, cfs_rq->next))
 		return cfs_rq->next;
 
-	return pick_eevdf(cfs_rq);
+	return pick_eevdf(cfs_rq, true);
 }
 
 static bool check_cfs_rq_runtime(struct cfs_rq *cfs_rq);
@@ -7980,6 +8044,41 @@ compute_energy(struct energy_env *eenv, struct perf_domain *pd,
 	return em_cpu_energy(pd->em_pd, max_util, busy_time, eenv->cpu_cap);
 }
 
+#ifdef CONFIG_SCHED_HIPHI
+/*
+ * Called under RCU after EAS or WALT has costed both choices. Never mix
+ * energy values from different models or introduce a new candidate.
+ */
+bool sched_hiphi_keep_prev(struct task_struct *p, int prev, int best,
+			   unsigned long prev_cost, unsigned long best_cost)
+{
+	struct cpuidle_state *old_idle, *new_idle;
+	unsigned long capacity, pressure;
+
+	if (READ_ONCE(hiphi_mode) < 3 || prev == best || !prev_cost ||
+	    prev_cost == ULONG_MAX || best_cost > prev_cost ||
+	    prev_cost - best_cost > (prev_cost >> 4))
+		return false;
+
+	if (READ_ONCE(p->__state) != TASK_WAKING || !hiphi_interactive(p) ||
+	    !cpu_active(prev) || !cpumask_test_cpu(prev, p->cpus_ptr) ||
+	    capacity_orig_of(prev) == capacity_orig_of(best) ||
+	    !available_idle_cpu(prev) || !available_idle_cpu(best))
+		return false;
+
+	/* Do not pin an interactive wakeup to a thermally limited CPU. */
+	capacity = arch_scale_cpu_capacity(prev);
+	pressure = arch_scale_thermal_pressure(prev);
+	if (pressure >= capacity ||
+	    uclamp_eff_value(p, UCLAMP_MIN) > capacity - pressure)
+		return false;
+
+	old_idle = idle_get_state(cpu_rq(prev));
+	new_idle = idle_get_state(cpu_rq(best));
+	return old_idle && new_idle && old_idle->exit_latency <= new_idle->exit_latency;
+}
+#endif
+
 /*
  * find_energy_efficient_cpu(): Find most energy-efficient target CPU for the
  * waking task. find_energy_efficient_cpu() looks for the CPU with maximum
@@ -8207,6 +8306,10 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 			best_thermal_cap = cpu_thermal_cap;
 		}
 	}
+	if (IS_ENABLED(CONFIG_SCHED_HIPHI) && prev_fits > 0 && best_fits > 0 &&
+	    best_delta < prev_delta &&
+	    sched_hiphi_keep_prev(p, prev_cpu, best_energy_cpu, prev_delta, best_delta))
+		goto unlock;
 	rcu_read_unlock();
 
 	if ((best_fits > prev_fits) ||
@@ -8369,6 +8472,25 @@ static void set_next_buddy(struct sched_entity *se)
 	}
 }
 
+static inline bool hiphi_short_wakeup(struct sched_entity *se,
+				      struct sched_entity *pse)
+{
+#ifdef CONFIG_SCHED_HIPHI
+	/* find_matching_se() may have walked up to a group entity. */
+	if (READ_ONCE(hiphi_mode) < 2 || !sched_feat(RUN_TO_PARITY) ||
+	    se->vlag != se->deadline || pse->slice >= se->slice ||
+	    !entity_before(pse, se) || !entity_is_task(se) || !entity_is_task(pse))
+		return false;
+
+	/* Exclude forks and load-balancer enqueues sharing this path. */
+	return READ_ONCE(task_of(pse)->__state) == TASK_WAKING &&
+	       hiphi_interactive(task_of(pse)) &&
+	       entity_eligible(cfs_rq_of(pse), pse);
+#else
+	return false;
+#endif
+}
+
 /*
  * Preempt the current task with a newly woken task if needed:
  */
@@ -8381,6 +8503,7 @@ static void check_preempt_wakeup(struct rq *rq, struct task_struct *p, int wake_
 	int cse_is_idle, pse_is_idle;
 	bool ignore = false;
 	bool preempt = false;
+	bool short_wakeup = false;
 
 	if (unlikely(se == pse))
 		return;
@@ -8449,10 +8572,9 @@ static void check_preempt_wakeup(struct rq *rq, struct task_struct *p, int wake_
 	if (ignore)
 		return;
 
-	/*
-	 * XXX pick_eevdf(cfs_rq) != se ?
-	 */
-	if (pick_eevdf(cfs_rq) == pse)
+	/* The wakee must still win the full eligible-deadline search. */
+	short_wakeup = hiphi_short_wakeup(se, pse);
+	if (pick_eevdf(cfs_rq, !short_wakeup) == pse)
 		goto preempt;
 
 	return;
@@ -8462,6 +8584,14 @@ preempt:
 
 	if (ignore)
 		return;
+
+	/*
+	 * Only now cancel set_next_entity()'s parity marker. Otherwise the
+	 * next pick would immediately reselect the protected current task.
+	 * Dequeue recomputes the real lag before it is used for placement.
+	 */
+	if (short_wakeup)
+		se->vlag = se->deadline - 1;
 
 	resched_curr(rq);
 }

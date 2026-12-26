@@ -2598,6 +2598,9 @@ extern const_debug unsigned int sysctl_sched_migration_cost;
 
 extern unsigned int sysctl_sched_base_slice;
 
+bool sched_hiphi_keep_prev(struct task_struct *p, int prev, int best,
+			   unsigned long prev_cost, unsigned long best_cost);
+
 #ifdef CONFIG_SCHED_DEBUG
 extern int sysctl_resched_latency_warn_ms;
 extern int sysctl_resched_latency_warn_once;
