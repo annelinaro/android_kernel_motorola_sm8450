@@ -16,3 +16,11 @@ boot into fastbootd/recovery, early failure under offline diagnosis.
 
 Companion repos: `android_kernel_motorola_sm8450-modules` and
 `android_kernel_qcom_sm8450-devicetrees`, same branch name.
+
+## Experimental scheduler
+
+The hiphi fragment builds the [interactive scheduling policy](Documentation/scheduler/hiphi.rst).
+It starts in control mode (`kernel.sched_hiphi_mode=0`). Build the matching
+`sched-walt.ko` with the kernel. With `CONFIG_SCHED_HIPHI=y` the module uses
+the additional GPL symbol `sched_hiphi_keep_prev`, even when the runtime
+mode is zero. Unset `CONFIG_SCHED_HIPHI` for a build without this dependency.

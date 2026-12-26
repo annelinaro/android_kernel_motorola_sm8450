@@ -14,6 +14,7 @@ Scheduler
     sched-domains
     sched-capacity
     sched-energy
+    hiphi
     schedutil
     sched-util-clamp
     sched-nice-design
